@@ -90,4 +90,4 @@ fact→entry supersession · notes survive reflow(reading)+ingest (state diff) �
 (unknown target, bad type, oversized body write nothing) + loopback fence via fake req/res ·
 concurrent note-add + lease-reconcile keeps both effects · migration fills the blocks ·
 role-card target accepted, ghost target rejected · tool surface (action enum, note params).
-Suite: 160 checks (sections 1–22 kept + new §23 notes block NT1–NT18), Node 20/22/24.
+Suite: 169 checks (sections 1–22 kept + §23 notes block NT1–NT18 + §24 roots block RX1–RX9 of the v1.4.0-1 increment), Node 20/22/24.

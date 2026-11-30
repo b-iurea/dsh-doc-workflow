@@ -125,7 +125,7 @@ function v3State(overrides) {
     consistency: { status: 'passed', verdicts: {}, updatedAt: 'x' },
     entries: { U1: { useful: true, title: 't', content: 'c', source_kind: 'doc', source_file: 'docs/api.md', source_quote: 'The billing team confirmed that Billing API v2 goes live on 2026-03-01.', addedAt: 'x' } },
     pendingDocs: [], plan: { writtenAt: 'x', notes: 'NOTES.md', plan: 'PLAN.md' },
-    notes: [], supersedions: [],
+    notes: [], supersedions: [], exclude: [],
     createdAt: 'x', updatedAt: 'x',
     ...overrides,
   }
@@ -1150,6 +1150,105 @@ r = await call({ action: 'ingest', paths: ['docs/new.md'] })
     'concurrent lease-reconcile + note-add under the state lock keep both effects')
 
   dn.forEach((x) => x())
+}
+
+// 24. v1.4.0-1 doc_roots ergonomics — issue #26 (checks RX1..RX9)
+{
+  const dirp = path.join(ROOT, 'ws-roots')
+  const dirp2 = path.join(ROOT, 'ws-roots2')
+  const dirp3 = path.join(ROOT, 'ws-roots3')
+  const dirp4 = path.join(ROOT, 'ws-roots4')
+  for (const d of [dirp, dirp2, dirp3, dirp4]) await fs.rm(d, { recursive: true, force: true })
+  await fs.mkdir(path.join(dirp, 'docs'), { recursive: true })
+  await fs.mkdir(path.join(dirp2, '.doc-workflow'), { recursive: true })
+  await fs.mkdir(path.join(dirp3, '.doc-workflow'), { recursive: true })
+  await fs.mkdir(path.join(dirp4, '.doc-workflow'), { recursive: true })
+  await fs.writeFile(path.join(dirp, 'docs/a.md'), 'Alpha document content for the roots test.\n', 'utf8')
+
+  const { tool: tr, disposers: dr } = stubTool(dirp)
+  const stateFile = path.join(dirp, '.doc-workflow/state.json')
+  const readSt = async () => JSON.parse(await fs.readFile(stateFile, 'utf8'))
+
+  // RX1: schema exposes start.exclude
+  record('RX1', tr.parameters.properties.exclude && tr.parameters.properties.exclude.type === 'array',
+    'tool schema: start gains exclude (array of strings)')
+
+  // RX2: start with file root + './non_usare/' → normalized exclude persisted, snapshot = the file itself
+  let r = await callOn(tr, { action: 'start', objective: 'Roots ergonomics test', doc_roots: ['docs/a.md'], exclude: ['./non_usare/'] })
+  let st = await readSt()
+  record('RX2', r.ok && JSON.stringify(st.exclude) === '["non_usare"]' && r.exclude.length === 1 &&
+    st.docSnapshot.files['docs/a.md'] && Object.keys(st.docSnapshot.files).length === 1 &&
+    (r.next || []).some((s) => /EXCLUDE active/.test(s)),
+    'file-root start: exclude normalized (./ + trailing /), snapshot covers exactly the file, guidance names it')
+
+  // RX3: a new sibling in the SAME folder is discovered; a new file in excluded non_usare is NOT
+  await fs.mkdir(path.join(dirp, 'non_usare'), { recursive: true })
+  await fs.writeFile(path.join(dirp, 'docs/b.md'), 'Beta arrives next to the root file.\n', 'utf8')
+  await fs.writeFile(path.join(dirp, 'non_usare/x.md'), 'Excluded folder content.\n', 'utf8')
+  r = await callOn(tr, { action: 'status' })
+  const disc = (r.discovered || []).map((d) => d.path)
+  record('RX3', disc.includes('docs/b.md') && !disc.includes('non_usare/x.md'),
+    'sibling of a file root is discovered; excluded folder subtree never surfaces')
+
+  // RX4: ingest acknowledges the sibling (leaves discovered, enters snapshot)
+  r = await callOn(tr, { action: 'ingest', paths: ['docs/b.md'] })
+  st = await readSt()
+  record('RX4', r.ok && (r.discovered || []).length === 0 && st.docSnapshot.files['docs/b.md'] &&
+    !st.docSnapshot.files['non_usare/x.md'],
+    'ingest acknowledges the sibling; excluded file stays out of the snapshot')
+
+  // RX5: lease reconcile (headless) picks up a sibling created while the panel was closed
+  const okLease = await leaseApi.heartbeat(stateFile)
+  await fs.writeFile(path.join(dirp, 'docs/sib.md'), 'Sibling seen by reconcile.\n', 'utf8')
+  await leaseApi.reconcile(stateFile)
+  r = await callOn(tr, { action: 'status' })
+  leaseApi.release(stateFile)
+  record('RX5', okLease === true && (r.discovered || []).some((d) => d.path === 'docs/sib.md'),
+    'leaseReconcile on a file-root state surfaces new siblings')
+
+  // RX6: doc_roots ["."] with exclude ["non_usare"] — root-level files discovered, excluded dir never
+  const { tool: tr2, disposers: dr2 } = stubTool(dirp2)
+  r = await callOn(tr2, { action: 'start', objective: 'Dot-root exclude test', doc_roots: ['.'], exclude: ['non_usare'] })
+  await fs.mkdir(path.join(dirp2, 'non_usare'), { recursive: true })
+  await fs.writeFile(path.join(dirp2, 'non_usare/y.md'), 'Inside excluded dir.\n', 'utf8')
+  await fs.writeFile(path.join(dirp2, 'top2.md'), 'Top-level document.\n', 'utf8')
+  r = await callOn(tr2, { action: 'status' })
+  const disc2 = (r.discovered || []).map((d) => d.path)
+  record('RX6', r.ok && JSON.stringify(r.exclude) === '["non_usare"]' &&
+    disc2.includes('top2.md') && !disc2.includes('non_usare/y.md'),
+    'folder root: exclude prunes the subtree from the live scan; siblings at root still discovered')
+  dr2.forEach((x) => x())
+
+  // RX7: exclude with an exact file path — that file never enters snapshot/discovery
+  const { tool: tr3, disposers: dr3 } = stubTool(dirp3)
+  r = await callOn(tr3, { action: 'start', objective: 'Exact-file exclude', doc_roots: ['.'], exclude: ['secret.md'] })
+  await fs.writeFile(path.join(dirp3, 'secret.md'), 'Top-secret, out of scope.\n', 'utf8')
+  await fs.writeFile(path.join(dirp3, 'public.md'), 'In-scope document.\n', 'utf8')
+  r = await callOn(tr3, { action: 'status' })
+  const disc3 = (r.discovered || []).map((d) => d.path)
+  record('RX7', r.ok && disc3.includes('public.md') && !disc3.includes('secret.md'),
+    'exclude matches an exact file path: the file is invisible to the scan')
+  dr3.forEach((x) => x())
+
+  // RX8: migration — v3 state without exclude gains the shell (additive, version stays 3)
+  const { tool: tr4, disposers: dr4 } = stubTool(dirp4)
+  const legacy = v3State()
+  delete legacy.exclude
+  await fs.writeFile(path.join(dirp4, '.doc-workflow/state.json'), JSON.stringify(legacy), 'utf8')
+  r = await callOn(tr4, { action: 'status' })
+  const st4 = JSON.parse(await fs.readFile(path.join(dirp4, '.doc-workflow/state.json'), 'utf8'))
+  record('RX8', r.ok && Array.isArray(st4.exclude) && st4.exclude.length === 0 && r.exclude.length === 0,
+    'migrateState fills the exclude shell (additive, version stays 3)')
+  dr4.forEach((x) => x())
+
+  // RX9: validation — non-array exclude rejected at start
+  r = await callOn(tr, { action: 'status' }) // keep tr alive
+  const { tool: tr5, disposers: dr5 } = stubTool(path.join(ROOT, 'ws-roots5'))
+  r = await callOn(tr5, { action: 'start', objective: 'x', doc_roots: ['docs'], exclude: 'non_usare' })
+  record('RX9', !r.ok && /exclude must be an array/.test(String(r.error)), 'string exclude rejected with clear error')
+  dr5.forEach((x) => x())
+
+  dr.forEach((x) => x())
 }
 
 console.log(results.join('\n'))

@@ -274,7 +274,8 @@ function migrateState(state) {
     state.interview &&
     state.presets &&
     Array.isArray(state.notes) &&
-    Array.isArray(state.supersedions)
+    Array.isArray(state.supersedions) &&
+    Array.isArray(state.exclude)
   )
     return false
   let dirty = false
@@ -290,6 +291,11 @@ function migrateState(state) {
   }
   if (!Array.isArray(state.supersedions)) {
     state.supersedions = []
+    dirty = true
+  }
+  // v1.4.0-1 (issue #26): exclude shell (additive, version stays 3)
+  if (!Array.isArray(state.exclude)) {
+    state.exclude = []
     dirty = true
   }
   for (const e of Object.values(state.entries)) {
@@ -541,6 +547,9 @@ function guidanceFor(state) {
     default:
       g.push('Call action=start with the objective and doc_roots.')
   }
+  // v1.4.0-1 (issue #26): an active exclude list is part of the reading contract
+  if (Array.isArray(state.exclude) && state.exclude.length && state.stage === 'reading')
+    g.push(`EXCLUDE active (v1.4.0-1): ${state.exclude.map((p) => '`' + p + '`').join(', ')} — files under these paths are NOT scanned and will never appear in discovered; do not read them.`)
   // v1.4.0 (issue #17): open notes are surfaced at every stage; FACTs drive the F×U matrix;
   // CONSTRAINTS are re-surfaced where they bind (interview proposal, plan writing)
   const notes = state.notes || []
@@ -577,6 +586,7 @@ function statusPayload(state, dirAbs) {
     stage: state.stage,
     objective: state.objective,
     doc_roots: state.doc_roots,
+    exclude: state.exclude || [],
     folder: dirAbs,
     entries: {
       useful: entries.filter((e) => e.useful).length,
@@ -640,13 +650,14 @@ function statusPayload(state, dirAbs) {
   return payload
 }
 
-function freshState(objective, docRoots, dirName) {
+function freshState(objective, docRoots, dirName, exclude) {
   return {
     kind: 'docflow',
     version: STATE_VERSION,
     dir: dirName,
     objective,
     doc_roots: docRoots,
+    exclude: Array.isArray(exclude) ? exclude : [],
     stage: 'reading',
     gates: {
       understanding: { status: 'open', asked: false, answered: false },
@@ -683,15 +694,65 @@ function relPath(cwd, abs) {
 }
 
 /** mtime/size manifest of one root (file root = itself; dir root = bounded recursive walk). */
-async function scanRootFiles(abs, cwd, files, counter) {
+/** v1.4.0-1 (issue #26): normalize exclude entries — relative posix paths, no '.', no '..'. */
+function normalizeExclude(list) {
+  const out = []
+  for (const e of list || []) {
+    if (typeof e !== 'string') continue
+    let p = e.trim().split('\\').join('/')
+    p = p.replace(/^\.\//, '').replace(/\/+$/, '')
+    if (!p || p === '.' || p.split('/').includes('..')) continue
+    out.push(p)
+  }
+  return out
+}
+
+/** Prefix match: rel === e (exact file) or rel starts with e + '/' (directory subtree). No globs. */
+function isExcludedRel(rel, exList) {
+  return exList.some((e) => rel === e || rel.startsWith(e + '/'))
+}
+
+async function scanRootFiles(abs, cwd, files, counter, exList) {
   let st
   try {
     st = await fs.stat(abs)
   } catch {
     return
   }
+  const rel = relPath(cwd, abs)
+  if (exList.length && isExcludedRel(rel, exList)) return
   if (st.isFile()) {
-    files[relPath(cwd, abs)] = { m: Math.floor(st.mtimeMs), s: st.size }
+    files[rel] = { m: Math.floor(st.mtimeMs), s: st.size }
+    // v1.4.0-1 (issue #26): a FILE root also watches its parent folder one level deep —
+    // new documents landing next to it become discoverable. Subdirectories are not scanned
+    // (the root is the file, not the tree).
+    const parent = path.dirname(abs)
+    if (parent && parent !== abs) {
+      let ents
+      try {
+        ents = await fs.readdir(parent, { withFileTypes: true })
+      } catch {
+        ents = []
+      }
+      for (const ent of ents) {
+        if (!ent.isFile() || ent.name.startsWith('.') || ent.name === 'node_modules') continue
+        const child = path.join(parent, ent.name)
+        const crel = relPath(cwd, child)
+        if (files[crel] || (exList.length && isExcludedRel(crel, exList))) continue
+        if (counter.n >= SCAN_FILE_CAP) {
+          counter.truncated = true
+          break
+        }
+        let fst
+        try {
+          fst = await fs.stat(child)
+        } catch {
+          continue
+        }
+        files[crel] = { m: Math.floor(fst.mtimeMs), s: fst.size }
+        counter.n++
+      }
+    }
     return
   }
   if (!st.isDirectory()) return
@@ -712,25 +773,29 @@ async function scanRootFiles(abs, cwd, files, counter) {
       const child = path.join(dir, ent.name)
       if (ent.isDirectory()) {
         if (ent.name.startsWith('.') || ent.name === 'node_modules') continue
+        if (exList.length && isExcludedRel(relPath(cwd, child), exList)) continue
         stack.push(child)
       } else if (ent.isFile()) {
+        const crel = relPath(cwd, child)
+        if (exList.length && isExcludedRel(crel, exList)) continue
         let fst
         try {
           fst = await fs.stat(child)
         } catch {
           continue
         }
-        files[relPath(cwd, child)] = { m: Math.floor(fst.mtimeMs), s: fst.size }
+        files[crel] = { m: Math.floor(fst.mtimeMs), s: fst.size }
         counter.n++
       }
     }
   }
 }
 
-async function snapshotDocRoots(cwd, docRoots) {
+async function snapshotDocRoots(cwd, docRoots, exclude) {
   const files = {}
   const counter = { n: 0, truncated: false }
-  for (const root of docRoots || []) await scanRootFiles(path.resolve(cwd, root), cwd, files, counter)
+  const exList = Array.isArray(exclude) ? exclude : []
+  for (const root of docRoots || []) await scanRootFiles(path.resolve(cwd, root), cwd, files, counter, exList)
   return { files, truncated: counter.truncated }
 }
 
@@ -756,13 +821,13 @@ function applyDiscovery(state, scan) {
  */
 async function discoverDocs(cwd, state) {
   if (!state.docSnapshot) {
-    const scan = await snapshotDocRoots(cwd, state.doc_roots)
+    const scan = await snapshotDocRoots(cwd, state.doc_roots, state.exclude)
     state.docSnapshot = { takenAt: now(), files: scan.files, truncated: scan.truncated }
     state.discoveredDocs = []
     return true
   }
   const before = (state.discoveredDocs || []).map((d) => `${d.path}:${d.kind}`).join('|')
-  const scan = await snapshotDocRoots(cwd, state.doc_roots)
+  const scan = await snapshotDocRoots(cwd, state.doc_roots, state.exclude)
   applyDiscovery(state, scan)
   return before !== state.discoveredDocs.map((d) => `${d.path}:${d.kind}`).join('|')
 }
@@ -1125,22 +1190,24 @@ async function runDocflow(ctx, exec, args) {
       if (state) return fail('A workflow already exists in this workspace.', 'Use action=status to inspect it, or action=reset (confirm="delete") to remove it and start over.')
       if (typeof args.objective !== 'string' || args.objective.trim() === '') return fail('start requires a non-empty objective.', 'Ask the user for the objective first (ask_user_question) if it is not obvious from the conversation.')
       if (!Array.isArray(args.doc_roots) || args.doc_roots.length === 0) return fail('start requires doc_roots: the directories/files to read.')
+      if (args.exclude !== undefined && !Array.isArray(args.exclude)) return fail('start exclude must be an array of relative paths (files/folders to ignore).')
       const dirName = safeDirName(args.dir)
       const startAbs = path.join(cwd, dirName)
-      const st = freshState(args.objective.trim(), args.doc_roots, dirName)
+      const exclude = normalizeExclude(args.exclude)
+      const st = freshState(args.objective.trim(), args.doc_roots, dirName, exclude)
       await fs.mkdir(startAbs, { recursive: true })
       await fs.writeFile(
         path.join(startAbs, 'objective.md'),
-        `# Objective\n\n${st.objective}\n\nDocument roots:\n${st.doc_roots.map((d) => `- ${d}`).join('\n')}\n\nStarted: ${st.createdAt}\n`,
+        `# Objective\n\n${st.objective}\n\nDocument roots:\n${st.doc_roots.map((d) => `- ${d}`).join('\n')}\n${exclude.length ? `\nExcluded paths:\n${exclude.map((d) => `- ${d}`).join('\n')}\n` : ''}\nStarted: ${st.createdAt}\n`,
         'utf8',
       )
       for (const gd of Object.values(GATE_DOCS)) await fs.writeFile(path.join(startAbs, gd.file), gd.header, 'utf8')
       // v1.3.2 (issue #11): baseline manifest — everything under doc_roots at start is "already known".
-      const baseScan = await snapshotDocRoots(cwd, st.doc_roots)
+      const baseScan = await snapshotDocRoots(cwd, st.doc_roots, st.exclude)
       st.docSnapshot = { takenAt: now(), files: baseScan.files, truncated: baseScan.truncated }
       await writeJson(path.join(startAbs, 'state.json'), st)
       await renderIndex(startAbs, st)
-      return { ok: true, stage: st.stage, folder: startAbs, next: guidanceFor(st) }
+      return { ok: true, stage: st.stage, folder: startAbs, exclude: st.exclude, next: guidanceFor(st) }
     }
 
     case 'status':
@@ -1744,7 +1811,7 @@ async function runDocflow(ctx, exec, args) {
         const norm = (p) => String(p).split(path.sep).join('/')
         const ingested = args.paths.map(norm)
         const under = (p) => ingested.some((ip) => p === ip || p.startsWith(ip + '/'))
-        const scan = await snapshotDocRoots(cwd, state.doc_roots)
+        const scan = await snapshotDocRoots(cwd, state.doc_roots, state.exclude)
         for (const [p, v] of Object.entries(scan.files)) if (under(p)) state.docSnapshot.files[p] = v
         for (const p of ingested) {
           const abs = path.resolve(cwd, p)
@@ -1811,7 +1878,7 @@ function makeTool(ctx) {
     name: 'docflow',
   description:
     'Document-driven workflow engine for project work: turn project documents into a source-verified index and a plan. ' +
-    'Stage machine: start(objective, doc_roots) -> read docs -> understanding gate (ask the user via ask_user_question, then gate_ask/gate_answer phase=understanding) -> add_entries (useful/not-useful filtered info; every entry MUST carry a verbatim source_quote plus source_kind "doc" (project source_file) or "external" (source_ref URL/path) — assumed content is rejected) -> attest(ok|suspect; trusted for external sources after human review) trustworthiness -> verify = INTEGRITY check (source readable + quote found verbatim; unvouched external sources keep it from passing; failures send you back to re-read and fix) -> CONSISTENCY phase: crosscheck records one verdict per pair of useful entries (consistent|conflict); conflicts block the workflow until the entries are corrected and re-reviewed -> gaps gate (ask the user what information is missing to reach the objective, phase=gaps) -> interview gate (phase=interview: propose the agent roles + delivery type code/docs/answer-only, the user confirms via gate_answer with the interview payload) -> emit_presets writes source-backed agent role cards under agents/ + PRESETS.md (answer-only skips presets explicitly) -> write_plan(notes_md, plan_md) -> emit_tasks (TEAM BRIDGE, only when presets were emitted): team task drafts rendered to TASKS.md, each 1:1 mappable to team_task_create (subject/description/role/plan_phase/write_scopes/blocked_by), or an explicit skip via tasks=[] + skip_reason -> reflow(to_stage, paths?): re-run any step at or upstream of the current stage, invalidating downstream artifacts (entries and gates history are never silently dropped); with to_stage=reading an optional paths list narrows the re-read to the user-picked files (selective re-read scope, reported as reading_scope in status). ' +
+    'Stage machine: start(objective, doc_roots, exclude?) -> read docs -> understanding gate (ask the user via ask_user_question, then gate_ask/gate_answer phase=understanding) -> add_entries (useful/not-useful filtered info; every entry MUST carry a verbatim source_quote plus source_kind "doc" (project source_file) or "external" (source_ref URL/path) — assumed content is rejected) -> attest(ok|suspect; trusted for external sources after human review) trustworthiness -> verify = INTEGRITY check (source readable + quote found verbatim; unvouched external sources keep it from passing; failures send you back to re-read and fix) -> CONSISTENCY phase: crosscheck records one verdict per pair of useful entries (consistent|conflict); conflicts block the workflow until the entries are corrected and re-reviewed -> gaps gate (ask the user what information is missing to reach the objective, phase=gaps) -> interview gate (phase=interview: propose the agent roles + delivery type code/docs/answer-only, the user confirms via gate_answer with the interview payload) -> emit_presets writes source-backed agent role cards under agents/ + PRESETS.md (answer-only skips presets explicitly) -> write_plan(notes_md, plan_md) -> emit_tasks (TEAM BRIDGE, only when presets were emitted): team task drafts rendered to TASKS.md, each 1:1 mappable to team_task_create (subject/description/role/plan_phase/write_scopes/blocked_by), or an explicit skip via tasks=[] + skip_reason -> reflow(to_stage, paths?): re-run any step at or upstream of the current stage, invalidating downstream artifacts (entries and gates history are never silently dropped); with to_stage=reading an optional paths list narrows the re-read to the user-picked files (selective re-read scope, reported as reading_scope in status). ' +
     'New documents arrive via ingest and re-enter the loop. status auto-discovers files under doc_roots that are new or changed since the last ingest (diffs an mtime/size manifest, on demand — no background polling) and keeps surfacing them in "discovered" + next guidance until you acknowledge with ingest; pre-ingest discovery never enters the flow by itself. status returns the current stage, gate/verification/consistency state and the exact next steps — follow its "next" guidance. ' +
     'REVIEW NOTES (v1.4.0): action=note records the user\'s typed notes on the workflow — note_action add with note {target, type: FACT|SUGGESTION|GUIDANCE|CONSTRAINT, body} (target = entry id U…/N…, emitted role name, or plan/notes/objective), list, address (id), restore (SUP… id), supersede (supersede {fact, entry, winner}). FACT notes are human-sourced: they need no quote, they join the consistency matrix as pairs against every useful entry, and a conflict with an entry is resolved by asking the user then recording the answer with supersede (winner fact|entry); restore inverts a supersession and withdraws the winning fact. The right-sidebar panel posts the same operations to POST /api/docflow/notes. ' +
     'The workflow state lives in a .doc-workflow/ folder in the session workspace (objective.md, index.md, questions-*.md, verification.md, consistency.md, agents/<role>.md, PRESETS.md, NOTES.md, PLAN.md, TASKS.md). Use this tool whenever asked to analyze project documents toward an objective, build/update index.md, verify source reliability or logical coherence, or write notes/plan from documentation.',
@@ -1824,6 +1891,7 @@ function makeTool(ctx) {
       },
       objective: { type: 'string', description: 'start: the work objective as defined by the user.' },
       doc_roots: { type: 'array', items: { type: 'string' }, description: 'start: documents/directories to read.' },
+      exclude: { type: 'array', items: { type: 'string' }, description: 'start: optional relative paths (files/folders) to ignore during scanning and auto-discovery (v1.4.0-1). Prefix match on the normalized relative path; no globs; a file root also watches its parent folder one level for new siblings.' },
       dir: { type: 'string', description: 'start: optional state folder name (default ".doc-workflow").' },
       phase: { type: 'string', enum: ['understanding', 'gaps', 'interview'], description: 'gate_ask/gate_answer.' },
       questions: { type: 'array', items: { type: 'object', properties: { question: { type: 'string' }, why: { type: 'string' } }, required: ['question'] } },
